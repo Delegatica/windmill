@@ -29,37 +29,60 @@ use serde::Deserialize;
 #[cfg(not(feature = "private"))]
 use windmill_common::error::{Error, Result};
 
+// Delegatica patch: reimplement instance user-creation + password set (OSS stubs are no-ops).
+// Uses runtime sqlx::query (not the query! macro) to avoid the SQLX_OFFLINE prepared-cache build step.
 #[cfg(not(feature = "private"))]
 pub async fn create_user(
-    _authed: ApiAuthed,
-    _db: DB,
+    authed: ApiAuthed,
+    db: DB,
     _webhook: WebhookShared,
-    _argon2: Arc<Argon2<'_>>,
-    mut _nu: NewUser,
+    argon2: Arc<Argon2<'_>>,
+    mut nu: NewUser,
 ) -> Result<(StatusCode, String)> {
-    Err(Error::internal_err(
-        "User creation is not implemented in the open-source version.".to_string(),
-    ))
+    windmill_api_auth::require_super_admin(&db, &authed.email).await?;
+    nu.email = nu.email.to_lowercase();
+    let password_hash = hash_password(argon2, nu.password)?;
+    sqlx::query(
+        "INSERT INTO password (email, password_hash, login_type, super_admin, verified, name, company, first_time_user) \
+         VALUES ($1, $2, 'password', $3, true, $4, $5, false)",
+    )
+    .bind(&nu.email)
+    .bind(&password_hash)
+    .bind(nu.super_admin)
+    .bind(nu.name.as_deref())
+    .bind(nu.company.as_deref())
+    .execute(&db)
+    .await?;
+    Ok((StatusCode::CREATED, format!("user {} created", nu.email)))
 }
 
 #[cfg(not(feature = "private"))]
 pub async fn set_password(
-    _db: DB,
-    _argon2: Arc<Argon2<'_>>,
+    db: DB,
+    argon2: Arc<Argon2<'_>>,
     _authed: ApiAuthed,
-    _user_email: &str,
-    _ep: EditPassword,
+    user_email: &str,
+    ep: EditPassword,
 ) -> Result<String> {
-    Err(Error::internal_err(
-        "Not implemented in Windmill's Open Source repository".to_string(),
-    ))
+    let password_hash = hash_password(argon2, ep.password)?;
+    sqlx::query("UPDATE password SET password_hash = $1 WHERE email = $2 AND login_type = 'password'")
+        .bind(&password_hash)
+        .bind(user_email)
+        .execute(&db)
+        .await?;
+    Ok(format!("password updated for {}", user_email))
 }
 
 #[cfg(not(feature = "private"))]
-pub fn hash_password(_argon2: Arc<Argon2<'_>>, _password: String) -> Result<String> {
-    Err(Error::internal_err(
-        "Not implemented in Windmill's Open Source repository".to_string(),
-    ))
+pub fn hash_password(argon2: Arc<Argon2<'_>>, password: String) -> Result<String> {
+    use argon2::password_hash::{rand_core::OsRng, SaltString};
+    use argon2::PasswordHasher;
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = argon2
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| Error::internal_err(format!("Unable to hash password: {e}")))?
+        .to_string();
+    Ok(hash)
 }
 
 #[cfg(not(feature = "private"))]
